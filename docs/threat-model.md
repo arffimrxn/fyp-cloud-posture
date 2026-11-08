@@ -88,6 +88,22 @@ Weights are proposed; the risk score per tier is the sum of the weights of its f
 
 All six STRIDE categories are covered: S (T-W1, T-X3), T (T-W2), R (T-X2), I (T-A1, T-D1, T-D2, T-X1), D (T-W3, T-D3), E (T-W4, T-A2, T-D4).
 
+## Security requirements
+| ID | Requirement | Control | Threats addressed |
+|---|---|---|---|
+| SR1 | All web traffic must pass through AWS WAF managed rules before reaching the load balancer | C1 | T-W2, T-W3 |
+| SR2 | Web servers must not have public IP addresses and must be reachable only through the load balancer | C2 | T-W1 |
+| SR3 | Each tier's security group must accept traffic only from the security group of the tier before it (ALB → web → app → database) | C3 | T-W1, T-A2 |
+| SR4 | The database subnet must have its own network ACL that allows traffic only from the app subnet and denies everything else | C4 | T-D4 |
+| SR5 | The database must not be publicly accessible | C5 | T-D1 |
+| SR6 | The database storage and snapshots must be encrypted with a KMS key | C6 | T-D2 |
+| SR7 | The database password must be stored in Secrets Manager, fetched at runtime, and never appear in plain text in Terraform code or state | C7 | T-A1 |
+| SR8 | Each tier's IAM role must allow only the specific actions and resources that tier needs, with no wildcard (*) or FullAccess policies | C8 | T-W4 |
+| SR9 | The S3 bucket must have Block Public Access turned on and default encryption enabled | C9 | T-X1 |
+| SR10 | The database must have automated backups and deletion protection enabled | C10 | T-D3 |
+| SR11 | Every action in the account must be recorded by a CloudTrail trail that covers all regions | C11 (proposed) | T-X2 |
+| SR12 | The root account must have MFA enabled | Account setup | T-X3 |
+
 ## Open questions for the supervisor
 1. Add **C11 CloudTrail logging** to the secured variant to cover Repudiation?
 2. **Root MFA** is a manual account setup, the same in both variants. Keep it as a scanner check even though it shows no difference?
