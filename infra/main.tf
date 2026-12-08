@@ -5,5 +5,6 @@ resource "aws_vpc" "main" {
 
   tags = {
     Name = "fyp-${var.environment}-vpc"
+    Tier = "network"
   }
 }
