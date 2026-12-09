@@ -101,3 +101,102 @@ resource "aws_vpc_security_group_ingress_rule" "ssh_any_ipv6" {
   to_port           = 22
   cidr_ipv6         = "::/0"
 }
+
+# ---------- Default security group (R14 / CIS 6.5) ----------
+# Secured: take over the VPC's default security group and remove all its rules.
+# (No ingress or egress blocks = no rules.) Baseline leaves AWS's default rules.
+resource "aws_default_security_group" "default" {
+  count  = local.is_baseline ? 0 : 1
+  vpc_id = aws_vpc.main.id
+
+  tags = { Name = "fyp-${var.environment}-default-sg", Tier = "network" }
+}
+
+# ---------- Network ACLs (R12 / CIS 6.2) ----------
+
+# Secured: the database subnets get their own ACL
+resource "aws_network_acl" "db" {
+  count      = local.is_baseline ? 0 : 1
+  vpc_id     = aws_vpc.main.id
+  subnet_ids = aws_subnet.isolated[*].id
+
+  # MySQL in, only from the two app subnets
+  ingress {
+    rule_no    = 100
+    action     = "allow"
+    protocol   = "tcp"
+    from_port  = 3306
+    to_port    = 3306
+    cidr_block = local.private_cidrs[0]
+  }
+  ingress {
+    rule_no    = 110
+    action     = "allow"
+    protocol   = "tcp"
+    from_port  = 3306
+    to_port    = 3306
+    cidr_block = local.private_cidrs[1]
+  }
+
+  # Replies back to the app subnets (ACLs are stateless)
+  egress {
+    rule_no    = 100
+    action     = "allow"
+    protocol   = "tcp"
+    from_port  = 1024
+    to_port    = 65535
+    cidr_block = local.private_cidrs[0]
+  }
+  egress {
+    rule_no    = 110
+    action     = "allow"
+    protocol   = "tcp"
+    from_port  = 1024
+    to_port    = 65535
+    cidr_block = local.private_cidrs[1]
+  }
+
+  tags = { Name = "fyp-${var.environment}-db-nacl", Tier = "database" }
+}
+
+# Secured: the default ACL (web and app subnets) blocks admin ports from the internet
+resource "aws_default_network_acl" "default" {
+  count                  = local.is_baseline ? 0 : 1
+  default_network_acl_id = aws_vpc.main.default_network_acl_id
+  subnet_ids             = concat(aws_subnet.public[*].id, aws_subnet.private[*].id)
+
+  ingress {
+    rule_no    = 10
+    action     = "deny"
+    protocol   = "tcp"
+    from_port  = 22
+    to_port    = 22
+    cidr_block = "0.0.0.0/0"
+  }
+  ingress {
+    rule_no    = 20
+    action     = "deny"
+    protocol   = "tcp"
+    from_port  = 3389
+    to_port    = 3389
+    cidr_block = "0.0.0.0/0"
+  }
+  ingress {
+    rule_no    = 100
+    action     = "allow"
+    protocol   = "-1"
+    from_port  = 0
+    to_port    = 0
+    cidr_block = "0.0.0.0/0"
+  }
+  egress {
+    rule_no    = 100
+    action     = "allow"
+    protocol   = "-1"
+    from_port  = 0
+    to_port    = 0
+    cidr_block = "0.0.0.0/0"
+  }
+
+  tags = { Name = "fyp-${var.environment}-default-nacl", Tier = "network" }
+}
