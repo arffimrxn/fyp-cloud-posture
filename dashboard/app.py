@@ -6,12 +6,17 @@ D2: "Run scan" button. It runs the posture scanner through the read-only role
     (profile fyp-scan) and shows the new results. It cannot change anything in AWS.
 Rules tab: all 15 CIS rules (plus R1') from docs/scanner-rules.md and docs/threat-model.md,
     with their status and how each rule did in the selected scan.
+D3: Deploy and Destroy buttons. They run Terraform in the infra folder after a confirmation
+    pop-up, one variant at a time, and always destroy the variant that is actually deployed.
 
 Run from the project folder:
     streamlit run dashboard/app.py
 """
 import json
+import shutil
+import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +26,10 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent.parent     # the project folder
 RESULTS_DIR = ROOT / "results"
 DOCS_DIR = ROOT / "docs"
+INFRA_DIR = ROOT / "infra"
+STATE_FILE = INFRA_DIR / "terraform.tfstate"      # Terraform's record of what is deployed
+LOG_DIR = RESULTS_DIR / "logs"                     # one log file per Deploy or Destroy
+EXPECTED_RESOURCES = {"secured": 42, "baseline": 38}
 
 sys.path.insert(0, str(ROOT))                      # lets the dashboard use the scanner package
 from scanner import config as scanner_config       # noqa: E402
@@ -168,6 +177,159 @@ def rule_result(rule_id, findings):
     return f"✅ {passed} passed"
 
 
+# ---------------------------------------------------------------- deploy and destroy (D3)
+def deployed_state():
+    """(variant, number of resources) from Terraform's local state file; (None, 0) if nothing is deployed.
+
+    This reads a file on this computer only; it does not call AWS."""
+    if not STATE_FILE.exists():
+        return None, 0
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):                  # Terraform may be writing the file right now
+        return "unknown", 0
+    managed = [r for r in state.get("resources", []) if r.get("mode") == "managed"]
+    count = sum(len(r.get("instances", [])) for r in managed)
+    if count == 0:
+        return None, 0
+    variant = "unknown"
+    for r in managed:
+        if r.get("type") == "aws_vpc":
+            for inst in r.get("instances", []):
+                attrs = inst.get("attributes", {})
+                tags = attrs.get("tags_all") or attrs.get("tags") or {}
+                variant = tags.get("Variant", variant)
+    return variant, count
+
+
+class TerraformJob:
+    """Runs one terraform apply or destroy in a background thread and keeps its output.
+
+    The thread lives in the dashboard's server process, so the run carries on even if the page
+    is refreshed, and every browser tab sees the same job."""
+
+    def __init__(self, action, variant):
+        self.action, self.variant = action, variant
+        self.lines, self.done, self.code = [], False, None
+        self.started, self.finished = datetime.now(), None
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.log_path = LOG_DIR / f"{self.started:%Y%m%d-%H%M%S}-{action}-{variant}.log"
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        terraform = shutil.which("terraform")
+        verb = "apply" if self.action == "deploy" else "destroy"
+        cmd = [terraform or "terraform", verb, "-auto-approve", "-input=false", "-no-color",
+               f"-var=environment={self.variant}"]
+        with open(self.log_path, "w", encoding="utf-8") as log:
+            log.write(f"> terraform {verb} -auto-approve -var=environment={self.variant}   (in {INFRA_DIR})\n")
+            if not terraform:
+                self.lines.append("Terraform was not found. Check that `terraform -version` works in a terminal.")
+                self.code = -1
+            else:
+                try:
+                    proc = subprocess.Popen(cmd, cwd=INFRA_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, encoding="utf-8", errors="replace")
+                    for line in proc.stdout:
+                        line = line.rstrip("\n")
+                        self.lines.append(line)
+                        log.write(line + "\n")
+                        log.flush()
+                    self.code = proc.wait()
+                except OSError as err:
+                    self.lines.append(f"Could not start Terraform: {err}")
+                    self.code = -1
+            log.write(f"\nExit code: {self.code}\n")
+        self.finished, self.done = datetime.now(), True
+
+    @property
+    def running(self):
+        return not self.done
+
+    def elapsed(self):
+        seconds = int(((self.finished or datetime.now()) - self.started).total_seconds())
+        return f"{seconds // 60} min {seconds % 60:02d} s" if seconds >= 60 else f"{seconds} s"
+
+
+@st.cache_resource
+def job_slot():
+    """One shared place for the current Terraform job (only one may run at a time)."""
+    return {"job": None}
+
+
+def current_job():
+    return job_slot()["job"]
+
+
+def start_job(action, variant):
+    job = current_job()
+    if job and job.running:                        # never start a second run
+        return
+    job_slot()["job"] = TerraformJob(action, variant)
+
+
+@st.dialog("Confirm deployment")
+def confirm_deploy(variant):
+    st.markdown(f"Create the **{variant}** variant (about {EXPECTED_RESOURCES[variant]} resources) "
+                f"in AWS region **ap-southeast-2**?")
+    if variant == "baseline":
+        st.warning("⚠️ The baseline is deliberately insecure (for example SSH open to the internet). "
+                   "Destroy it when you have finished.")
+    st.caption("Terraform uses your fyp sign-in. Only one variant can be deployed at a time.")
+    c1, c2 = st.columns(2)
+    if c1.button("🚀 Confirm deploy", type="primary", width="stretch"):
+        start_job("deploy", variant)
+        st.rerun()
+    if c2.button("Cancel", width="stretch"):
+        st.rerun()
+
+
+@st.dialog("Confirm destroy")
+def confirm_destroy(variant, count):
+    st.markdown(f"Delete the deployed **{variant}** variant ({count} resources) from AWS?")
+    st.caption("This uses the variant recorded in Terraform's state, so it always matches what is deployed. "
+               "Saved scan results are kept.")
+    c1, c2 = st.columns(2)
+    if c1.button("🗑️ Confirm destroy", type="primary", width="stretch"):
+        start_job("destroy", variant)
+        st.rerun()
+    if c2.button("Cancel", width="stretch"):
+        st.rerun()
+
+
+@st.fragment(run_every=1)
+def live_terraform_log():
+    """Refreshes every second while Terraform runs; reloads the whole page when it finishes."""
+    job = current_job()
+    if not job:
+        return
+    if job.done:
+        st.rerun()                                 # refresh the sidebar status and the buttons
+    doing = "Deploying" if job.action == "deploy" else "Destroying"
+    st.info(f"⏳ {doing} the **{job.variant}** variant with Terraform... {job.elapsed()} so far. "
+            "You can keep reading results; the buttons unlock when it finishes.")
+    st.code("\n".join(job.lines[-20:]) or "Starting Terraform...", language="text")
+
+
+def terraform_result_panel(job):
+    """The outcome of the last Deploy or Destroy, with the full log."""
+    did = "Deploy" if job.action == "deploy" else "Destroy"
+    if job.code == 0:
+        nxt = " Press **Run scan** to check it." if job.action == "deploy" else ""
+        st.success(f"✅ {did} complete: {job.variant} variant, {job.elapsed()}.{nxt}")
+    else:
+        st.error(f"⛔ {did} of the {job.variant} variant failed (exit code {job.code}).")
+        text = "\n".join(job.lines).lower()
+        if any(k in text for k in ("expired", "login", "credential", "token")):
+            st.markdown("Your AWS sign-in may have expired. Run this in the terminal, then try again:")
+            st.code("aws login --profile fyp", language="powershell")
+    with st.expander(f"Terraform log (saved as results/logs/{job.log_path.name})"):
+        st.code("\n".join(job.lines[-400:]) or "(no output)", language="text")
+    if st.button("Clear this message"):
+        job_slot()["job"] = None
+        st.rerun()
+
+
 # ---------------------------------------------------------------- live scan (D2)
 def run_live_scan():
     """Run the read-only scanner, save the results and show them. Nothing in AWS is changed."""
@@ -193,10 +355,40 @@ def run_live_scan():
 st.sidebar.title("🛡️ Cloud Posture")
 st.sidebar.caption("Three-tier AWS prototype · CIS AWS Foundations v7.1.0")
 
+job = current_job()
+busy = bool(job and job.running)
+variant_now, resources_now = deployed_state()
+
+st.sidebar.subheader("Deployment")
+if busy:
+    st.sidebar.info(f"⏳ {'Deploying' if job.action == 'deploy' else 'Destroying'} {job.variant}...")
+elif variant_now is None:
+    st.sidebar.markdown("**Now:** nothing deployed")
+elif variant_now == "unknown":
+    st.sidebar.warning("⚠️ Terraform state shows resources but no variant tag. Check `terraform state list` in infra.")
+else:
+    st.sidebar.markdown(f"**Now:** 🟢 {variant_now.capitalize()} deployed ({resources_now} resources)")
+
+pick = st.sidebar.radio("Variant to deploy", ["secured", "baseline"], format_func=str.capitalize,
+                        horizontal=True, disabled=busy or variant_now is not None)
+d1, d2 = st.sidebar.columns(2)
+if d1.button("🚀 Deploy", width="stretch", disabled=busy or variant_now is not None,
+             help="Disabled while a variant is deployed: destroy it first."):
+    confirm_deploy(pick)
+if d2.button("🗑️ Destroy", width="stretch", disabled=busy or variant_now in (None, "unknown"),
+             help="Always destroys the variant that is actually deployed."):
+    confirm_destroy(variant_now, resources_now)
+
 st.sidebar.subheader("Live scan")
 st.sidebar.caption("Reads the deployed variant through the read-only role. It cannot change anything in AWS.")
-if st.sidebar.button("🔍 Run scan", type="primary", width="stretch"):
+if st.sidebar.button("🔍 Run scan", type="primary", width="stretch", disabled=busy):
     run_live_scan()
+
+# Terraform progress, or the result of the last run
+if busy:
+    live_terraform_log()
+elif job:
+    terraform_result_panel(job)
 
 # messages from the last scan attempt
 if "scan_done" in st.session_state:
