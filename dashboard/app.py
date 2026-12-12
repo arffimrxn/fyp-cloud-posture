@@ -4,6 +4,8 @@ D1: shows saved scan results from the results folder. This part makes no AWS cal
     so it also works offline (for example if the internet fails during the demo).
 D2: "Run scan" button. It runs the posture scanner through the read-only role
     (profile fyp-scan) and shows the new results. It cannot change anything in AWS.
+Rules tab: all 15 CIS rules (plus R1') from docs/scanner-rules.md and docs/threat-model.md,
+    with their status and how each rule did in the selected scan.
 
 Run from the project folder:
     streamlit run dashboard/app.py
@@ -18,12 +20,23 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parent.parent     # the project folder
 RESULTS_DIR = ROOT / "results"
+DOCS_DIR = ROOT / "docs"
 
 sys.path.insert(0, str(ROOT))                      # lets the dashboard use the scanner package
 from scanner import config as scanner_config       # noqa: E402
 scanner_config.RESULTS_DIR = str(RESULTS_DIR)      # save new scans in the project's results folder
 TIERS = ["Web", "App", "Database", "Account and network"]
 SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+WEIGHTS = {"Critical": 10, "High": 5, "Medium": 2, "Low": 1}
+CONTROL_NAMES = {   # same names as Figure 3.4 and the scanner's findings
+    "C1": "C1 WAF managed rules", "C2": "C2 No public IP", "C3": "C3 Tier-to-tier security groups",
+    "C4": "C4 Network ACLs", "C5": "C5 RDS not public", "C6": "C6 Encryption at rest (KMS)",
+    "C7": "C7 Secrets Manager", "C8": "C8 Least-privilege IAM", "C9": "C9 S3 protection",
+    "C10": "C10 Backups, deletion protection", "C11": "C11 Logging",
+    "Account setup": "Account setup: MFA on root",
+}
+STRIDE = {"S": "Spoofing", "T": "Tampering", "R": "Repudiation", "I": "Information disclosure",
+          "D": "Denial of service", "E": "Elevation of privilege"}
 
 # Status colours (text shades that stay readable on a white page)
 GOOD, WARN, BAD, MUTED = "#0A7A1F", "#9A6200", "#C8293A", "#5B6573"
@@ -38,6 +51,13 @@ st.markdown("""
 .kpi-sub {font-size: 0.85rem; font-weight: 600; margin-top: 4px;}
 </style>
 """, unsafe_allow_html=True)
+
+
+def md(text):
+    """Escape characters that Streamlit would read as formatting, e.g. the * in 's3:* on *'."""
+    for ch in "\\`*_~[]":
+        text = str(text).replace(ch, "\\" + ch)
+    return text
 
 
 def risk_level(score):
@@ -80,6 +100,72 @@ def scan_time(scan):
 def scan_label(path):
     scan = load_scan(path)
     return f"{scan['variant'].capitalize()}  ·  {scan_time(scan)}"
+
+
+# ---------------------------------------------------------------- rules catalogue (Rules tab)
+def markdown_rows(text, heading):
+    """Rows of the first markdown table under a '## heading', as lists of cell strings."""
+    rows, inside = [], False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("## "):
+            inside = line[3:].strip().lower() == heading.lower()
+            continue
+        if inside and line.startswith("|") and not line.startswith("|---"):
+            rows.append([c.strip() for c in line.strip("|").split("|")])
+    return rows[1:]                                 # drop the header row
+
+
+def rules_catalogue():
+    """The 15 design rules plus R1', merged from docs/scanner-rules.md and the scanner itself."""
+    from scanner.rules import RULES as PROTOTYPE   # the rules the prototype actually runs
+    built = {r["id"]: r for r in PROTOTYPE}
+    text = (DOCS_DIR / "scanner-rules.md").read_text(encoding="utf-8")
+    trace = {r[0]: r for r in markdown_rows(text, "Traceability")}
+    rows = []
+    for rid, cis, title, tier, severity in markdown_rows(text, "The 15 rules"):
+        _, control, threats, _prowler = trace.get(rid, [rid, "", "", ""])
+        if rid in built:
+            title, status = built[rid]["title"], "✅ In prototype"
+        elif rid == "R1":
+            status = "🕒 Pending for FYP2 (replaced by R1' for now)"
+        else:
+            status = "🕒 Pending for FYP2"
+        rows.append({"id": rid, "cis": cis, "title": title, "tier": tier, "severity": severity,
+                     "control": ", ".join(CONTROL_NAMES.get(c.strip(), c.strip()) for c in control.split(",")),
+                     "threats": threats, "status": status})
+        if rid == "R1" and "R1'" in built:          # the prototype's stand-in for R1
+            r13 = trace.get("R13", ["", "", "", ""])
+            sub = built["R1'"]
+            rows.append({"id": "R1'", "cis": sub["cis"], "title": sub["title"], "tier": "Web, App, DB",
+                         "severity": sub["severity"], "control": sub["control"], "threats": r13[2],
+                         "status": "✅ In prototype (replaces R1)"})
+    return rows
+
+
+def threat_list():
+    """Threat ID -> 'component · STRIDE category: threat sentence', from docs/threat-model.md."""
+    threats = {}
+    path = DOCS_DIR / "threat-model.md"
+    if not path.exists():
+        return threats
+    for line in path.read_text(encoding="utf-8").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 4 and cells[0].startswith("T-"):
+            threats[cells[0]] = f"{cells[1]} · {STRIDE.get(cells[2], cells[2])}: {cells[3]}"
+    return threats
+
+
+def rule_result(rule_id, findings):
+    """How one rule did in the selected scan, e.g. '⛔ 2 failed · 2 passed'."""
+    mine = [f for f in findings if f["rule"] == rule_id]
+    if not mine:
+        return "—"
+    failed = sum(f["result"] == "FAIL" for f in mine)
+    passed = len(mine) - failed
+    if failed:
+        return f"⛔ {failed} failed · {passed} passed" if passed else f"⛔ {failed} failed"
+    return f"✅ {passed} passed"
 
 
 # ---------------------------------------------------------------- live scan (D2)
@@ -167,7 +253,7 @@ st.caption("Risk score: 0 means no risk found and 100 means every check failed, 
            "(Critical 10, High 5, Medium 2, Low 1). Levels: Low below 20, Medium 20 to 49.9, High 50 and above.")
 st.write("")
 
-tab_results, = st.tabs(["Results"])
+tab_results, tab_rules = st.tabs(["Results", "Rules"])
 
 with tab_results:
     # ------------------------------------------------------------ risk score per tier
@@ -194,10 +280,10 @@ with tab_results:
         st.success("✅ No findings. Every check passed for the eight prototype rules.")
     for f in failed:
         with st.expander(f"⛔ {f['severity'].upper()}  ·  {f['rule']} (CIS {f['cis']})  ·  {f['resource_name']}"):
-            st.markdown(f"**Requirement:** {f['title']}")
-            st.markdown(f"**Observed:** {f['evidence']}")
-            st.markdown(f"**Risk:** {f['risk']}")
-            st.markdown(f"**Remediation:** {f['fix']}")
+            st.markdown(f"**Requirement:** {md(f['title'])}")
+            st.markdown(f"**Observed:** {md(f['evidence'])}")
+            st.markdown(f"**Risk:** {md(f['risk'])}")
+            st.markdown(f"**Remediation:** {md(f['fix'])}")
             st.caption(f"Tier: {f['tier']}  ·  Control: {f['control']}  ·  Resource ID: {f['resource_id']}")
 
     # ------------------------------------------------------------ every check
@@ -209,3 +295,45 @@ with tab_results:
     } for f in findings])
     result_colour = lambda v: f"color: {GOOD if 'PASS' in v else BAD}; font-weight: 600"
     st.dataframe(table.style.map(result_colour, subset=["Result"]), hide_index=True, width="stretch")
+
+with tab_rules:
+    try:
+        catalogue = rules_catalogue()
+    except (OSError, ValueError) as err:
+        st.warning(f"⚠️ Could not read docs/scanner-rules.md ({err}).")
+        catalogue = []
+    if catalogue:
+        in_proto = sum(r["status"].startswith("✅") for r in catalogue)
+        pending = sum(r["status"].startswith("🕒") for r in catalogue)
+        st.subheader("Scanner Rules")
+        st.markdown(f"**15 rules from the CIS AWS Foundations Benchmark v7.1.0.** The prototype runs "
+                    f"**{in_proto}**: {in_proto - 1} of the 15, plus R1', which stands in for R1 until the account "
+                    f"is upgraded. The other **{pending}** are pending for FYP2: R1 and {pending - 1} rules that "
+                    f"need charged resources such as EC2, RDS, KMS or CloudTrail.")
+        rules_table = pd.DataFrame([{
+            "Rule": r["id"], "CIS": r["cis"], "What it checks": md(r["title"]),
+            "Severity": f"{r['severity']} ({WEIGHTS.get(r['severity'], '?')})", "Tier": r["tier"],
+            "Control": r["control"], "Threats": r["threats"].replace("-", "\u2011"), "Status": r["status"],
+            "This scan": rule_result(r["id"], findings),
+        } for r in catalogue])
+
+        def this_scan_colour(v):
+            return f"color: {BAD}; font-weight: 600" if "failed" in v else (
+                f"color: {GOOD}; font-weight: 600" if "passed" in v else f"color: {MUTED}")
+
+        def status_colour(v):
+            return f"color: {GOOD}; font-weight: 600" if v.startswith("✅") else f"color: {MUTED}"
+
+        st.table(rules_table.style.hide(axis="index")
+                 .map(this_scan_colour, subset=["This scan"])
+                 .map(status_colour, subset=["Status"]))
+        st.caption(f"\"This scan\" shows how each rule did in the scan selected in the sidebar "
+                   f"({scan['variant']}, {scan_time(scan)}). Severity weights: Critical 10, High 5, Medium 2, Low 1.")
+
+        threats = threat_list()
+        used = sorted({t.strip() for r in catalogue for t in r["threats"].split(",") if t.strip()},
+                      key=lambda t: (t[:3], int(t[3:]) if t[3:].isdigit() else 0))
+        if threats and used:
+            with st.expander("What the threat IDs mean (from the STRIDE threat model)"):
+                for t in used:
+                    st.markdown(f"**{t}** · {md(threats.get(t, 'not found in docs/threat-model.md'))}")
