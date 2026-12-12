@@ -1,0 +1,14 @@
+# Dashboard settings (read by "streamlit run" from the project folder)
+
+[server]
+address = "localhost"        # only this computer can open the dashboard
+
+[browser]
+gatherUsageStats = false     # do not send usage statistics to Streamlit
+
+[client]
+toolbarMode = "minimal"      # hides Streamlit's own "Deploy" menu, so it is not confused with ours
+
+[theme]
+base = "light"
+primaryColor = "#1b64be"
