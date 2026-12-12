@@ -8,6 +8,8 @@ Rules tab: all 15 CIS rules (plus R1') from docs/scanner-rules.md and docs/threa
     with their status and how each rule did in the selected scan.
 D3: Deploy and Destroy buttons. They run Terraform in the infra folder after a confirmation
     pop-up, one variant at a time, and always destroy the variant that is actually deployed.
+D4: Comparison tab. Puts a baseline scan and a secured scan side by side (headline change,
+    risk score per tier, and the result of every rule in both scans).
 
 Run from the project folder:
     streamlit run dashboard/app.py
@@ -20,6 +22,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -49,6 +52,8 @@ STRIDE = {"S": "Spoofing", "T": "Tampering", "R": "Repudiation", "I": "Informati
 
 # Status colours (text shades that stay readable on a white page)
 GOOD, WARN, BAD, MUTED = "#0A7A1F", "#9A6200", "#C8293A", "#5B6573"
+# Series colours for the two variants in charts (identity, not status; checked for colour blindness)
+VARIANT_COLOURS = {"Baseline": "#257DE0", "Secured": "#F47230"}
 
 st.set_page_config(page_title="Cloud Posture Dashboard", page_icon="🛡️", layout="wide")
 
@@ -58,6 +63,17 @@ st.markdown("""
 .kpi-label {font-size: 0.85rem; color: #5B6573; margin-bottom: 4px;}
 .kpi-value {font-size: 2.1rem; font-weight: 700; line-height: 1.15;}
 .kpi-sub {font-size: 0.85rem; font-weight: 600; margin-top: 4px;}
+/* Deploy buttons green, Destroy buttons red; locked buttons stay grey */
+.st-key-deploy_btn button, .st-key-confirm_deploy button {
+    background-color: #0A7A1F; border-color: #0A7A1F; color: #FFFFFF;}
+.st-key-deploy_btn button:hover, .st-key-confirm_deploy button:hover {
+    background-color: #08621A; border-color: #08621A; color: #FFFFFF;}
+.st-key-destroy_btn button, .st-key-confirm_destroy button {
+    background-color: #C8293A; border-color: #C8293A; color: #FFFFFF;}
+.st-key-destroy_btn button:hover, .st-key-confirm_destroy button:hover {
+    background-color: #A8202F; border-color: #A8202F; color: #FFFFFF;}
+.st-key-deploy_btn button:disabled, .st-key-destroy_btn button:disabled {
+    background-color: #EEF0F3; border-color: #DDE1E6; color: #9AA4B2;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -277,7 +293,7 @@ def confirm_deploy(variant):
                    "Destroy it when you have finished.")
     st.caption("Terraform uses your fyp sign-in. Only one variant can be deployed at a time.")
     c1, c2 = st.columns(2)
-    if c1.button("🚀 Confirm deploy", type="primary", width="stretch"):
+    if c1.button("Confirm deploy", key="confirm_deploy", width="stretch"):
         start_job("deploy", variant)
         st.rerun()
     if c2.button("Cancel", width="stretch"):
@@ -290,7 +306,7 @@ def confirm_destroy(variant, count):
     st.caption("This uses the variant recorded in Terraform's state, so it always matches what is deployed. "
                "Saved scan results are kept.")
     c1, c2 = st.columns(2)
-    if c1.button("🗑️ Confirm destroy", type="primary", width="stretch"):
+    if c1.button("Confirm destroy", key="confirm_destroy", width="stretch"):
         start_job("destroy", variant)
         st.rerun()
     if c2.button("Cancel", width="stretch"):
@@ -328,6 +344,64 @@ def terraform_result_panel(job):
     if st.button("Clear this message"):
         job_slot()["job"] = None
         st.rerun()
+
+
+# ---------------------------------------------------------------- comparison (D4)
+def rule_outcomes(findings):
+    """Rule ID -> (failed, total) for one scan."""
+    out = {}
+    for f in findings:
+        failed, total = out.get(f["rule"], (0, 0))
+        out[f["rule"]] = (failed + (f["result"] == "FAIL"), total + 1)
+    return out
+
+
+def outcome_text(outcome):
+    if not outcome:
+        return "—"
+    failed, total = outcome
+    return f"⛔ FAIL ({failed} of {total})" if failed else f"✅ PASS ({total} of {total})"
+
+
+def change_text(before, after):
+    if not before or not after:
+        return "—"
+    b_fail, a_fail = before[0] > 0, after[0] > 0
+    if b_fail and not a_fail:
+        return "✅ Fixed"
+    if b_fail and a_fail:
+        return "⛔ Still failing"
+    if a_fail:
+        return "⚠️ New failure"
+    return "Passed in both"
+
+
+def tier_chart(base_scan, sec_scan):
+    """Grouped bars: risk score per tier for the baseline and the secured scan, with values labelled."""
+    rows = []
+    for tier in TIERS + ["Overall"]:
+        for name, sc in (("Baseline", base_scan), ("Secured", sec_scan)):
+            s = sc["scores"].get(tier)
+            if s:
+                rows.append({"Tier": tier, "Variant": name, "Risk score": s["normalised"],
+                             "Failed checks": f"{s['failed']} of {s['checks']}"})
+    data = pd.DataFrame(rows)
+    enc = dict(
+        y=alt.Y("Tier:N", sort=TIERS + ["Overall"], title=None,
+                axis=alt.Axis(labelFontSize=13, labelColor="#1F2933", labelLimit=220, ticks=False, domain=False)),
+        yOffset=alt.YOffset("Variant:N", sort=["Baseline", "Secured"], scale=alt.Scale(paddingInner=0.15)),
+        x=alt.X("Risk score:Q", scale=alt.Scale(domain=[0, 105]), title="Risk score (0-100)",
+                axis=alt.Axis(values=[0, 20, 50, 100], gridColor="#E7E7E7", domain=False, tickColor="#C2C2C2")),
+        color=alt.Color("Variant:N", sort=["Baseline", "Secured"],
+                        scale=alt.Scale(domain=list(VARIANT_COLOURS), range=list(VARIANT_COLOURS.values())),
+                        legend=alt.Legend(orient="top", title=None, labelFontSize=13, symbolType="square")),
+        tooltip=["Tier", "Variant", alt.Tooltip("Risk score:Q", format=".1f"), "Failed checks"],
+    )
+    bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(**enc)
+    text_enc = {k: v for k, v in enc.items() if k != "color"}   # labels use the text colour, not the series colour
+    labels = alt.Chart(data).mark_text(align="left", dx=5, fontSize=12, color="#3F4E61").encode(
+        text=alt.Text("Risk score:Q", format=".1f"), **text_enc)
+    return (bars + labels).properties(height=330).configure_view(stroke=None)
 
 
 # ---------------------------------------------------------------- live scan (D2)
@@ -372,16 +446,16 @@ else:
 pick = st.sidebar.radio("Variant to deploy", ["secured", "baseline"], format_func=str.capitalize,
                         horizontal=True, disabled=busy or variant_now is not None)
 d1, d2 = st.sidebar.columns(2)
-if d1.button("🚀 Deploy", width="stretch", disabled=busy or variant_now is not None,
+if d1.button("Deploy", key="deploy_btn", width="stretch", disabled=busy or variant_now is not None,
              help="Disabled while a variant is deployed: destroy it first."):
     confirm_deploy(pick)
-if d2.button("🗑️ Destroy", width="stretch", disabled=busy or variant_now in (None, "unknown"),
+if d2.button("Destroy", key="destroy_btn", width="stretch", disabled=busy or variant_now in (None, "unknown"),
              help="Always destroys the variant that is actually deployed."):
     confirm_destroy(variant_now, resources_now)
 
 st.sidebar.subheader("Live scan")
 st.sidebar.caption("Reads the deployed variant through the read-only role. It cannot change anything in AWS.")
-if st.sidebar.button("🔍 Run scan", type="primary", width="stretch", disabled=busy):
+if st.sidebar.button("Run scan", type="primary", width="stretch", disabled=busy):
     run_live_scan()
 
 # Terraform progress, or the result of the last run
@@ -445,7 +519,7 @@ st.caption("Risk score: 0 means no risk found and 100 means every check failed, 
            "(Critical 10, High 5, Medium 2, Low 1). Levels: Low below 20, Medium 20 to 49.9, High 50 and above.")
 st.write("")
 
-tab_results, tab_rules = st.tabs(["Results", "Rules"])
+tab_results, tab_compare, tab_rules = st.tabs(["Results", "Comparison", "Rules"])
 
 with tab_results:
     # ------------------------------------------------------------ risk score per tier
@@ -529,3 +603,66 @@ with tab_rules:
             with st.expander("What the threat IDs mean (from the STRIDE threat model)"):
                 for t in used:
                     st.markdown(f"**{t}** · {md(threats.get(t, 'not found in docs/threat-model.md'))}")
+
+
+with tab_compare:
+    baselines = [p for p in files if p.name.startswith("baseline-")]
+    secureds = [p for p in files if p.name.startswith("secured-")]
+    if not baselines or not secureds:
+        st.info("The comparison needs at least one baseline scan and one secured scan. "
+                "Deploy each variant, press Run scan, then destroy it.")
+    else:
+        st.subheader("Baseline vs Secured")
+        p1, p2 = st.columns(2)
+        base_path = p1.selectbox("Baseline scan", baselines, format_func=scan_label, key="cmp_base")
+        sec_path = p2.selectbox("Secured scan", secureds, format_func=scan_label, key="cmp_sec")
+        base, sec = load_scan(base_path), load_scan(sec_path)
+        b_all, s_all = base["scores"]["Overall"], sec["scores"]["Overall"]
+        b_lvl, b_col, _ = risk_level(b_all["normalised"])
+        s_lvl, s_col, _ = risk_level(s_all["normalised"])
+        drop = b_all["normalised"] - s_all["normalised"]
+        pct = f"{drop / b_all['normalised'] * 100:.0f}% lower" if b_all["normalised"] else "no change"
+        b_rules, s_rules = rule_outcomes(base["findings"]), rule_outcomes(sec["findings"])
+        fixed = sum(1 for f in base["findings"] if f["result"] == "FAIL") - s_all["failed"]
+
+        k1, k2, k3 = st.columns(3)
+        arrow = '<span style="color:#5B6573; font-weight:400"> → </span>'
+        k1.markdown(kpi("Overall risk score (0-100)",
+                        f'<span style="color:{b_col}">{b_all["normalised"]:.1f}</span>{arrow}'
+                        f'<span style="color:{s_col}">{s_all["normalised"]:.1f}</span>',
+                        f"▼ {drop:.1f} points ({pct}) · {b_lvl} → {s_lvl}",
+                        None, GOOD if drop > 0 else MUTED), unsafe_allow_html=True)
+        k2.markdown(kpi("Failed checks",
+                        f'<span style="color:{BAD if b_all["failed"] else GOOD}">{b_all["failed"]} of {b_all["checks"]}</span>'
+                        f'{arrow}<span style="color:{BAD if s_all["failed"] else GOOD}">{s_all["failed"]} of {s_all["checks"]}</span>',
+                        "baseline → secured"), unsafe_allow_html=True)
+        k3.markdown(kpi("Findings fixed", f"{max(fixed, 0)}",
+                        f"✅ fixed by the secured variant · {s_all['failed']} still failing",
+                        GOOD if fixed > 0 else None, GOOD if s_all["failed"] == 0 else BAD), unsafe_allow_html=True)
+        st.write("")
+
+        st.subheader("Risk Score per Tier")
+        st.altair_chart(tier_chart(base, sec), width="stretch")
+        st.caption("The secured variant has more checks than the baseline (17 against 15 in the prototype) because "
+                   "it has more resources to check, such as the database network ACL and the flow log role. "
+                   "That is why the variants are compared by their 0-100 scores rather than by raw counts.")
+
+        st.subheader("Every Rule in Both Scans")
+        rule_ids = sorted(set(b_rules) | set(s_rules),
+                          key=lambda r: next((SEVERITY_ORDER.get(f["severity"], 9) for f in base["findings"] + sec["findings"]
+                                              if f["rule"] == r), 9))
+        meta = {f["rule"]: f for f in base["findings"] + sec["findings"]}
+        cmp_table = pd.DataFrame([{
+            "Rule": r, "CIS": meta[r]["cis"], "Severity": meta[r]["severity"], "Check": md(meta[r]["title"]),
+            "Baseline": outcome_text(b_rules.get(r)), "Secured": outcome_text(s_rules.get(r)),
+            "Change": change_text(b_rules.get(r), s_rules.get(r)),
+        } for r in rule_ids])
+
+        def result_colour(v):
+            return (f"color: {BAD}; font-weight: 600" if ("FAIL" in v or "Still" in v) else
+                    f"color: {GOOD}; font-weight: 600" if ("PASS" in v or "Fixed" in v) else
+                    f"color: {WARN}; font-weight: 600" if "New" in v else f"color: {MUTED}")
+
+        st.table(cmp_table.style.hide(axis="index").map(result_colour, subset=["Baseline", "Secured", "Change"]))
+        st.caption("(n of m) counts resources: for example, R13 checks every security group in the VPC.")
+
