@@ -10,6 +10,8 @@ D3: Deploy and Destroy buttons. They run Terraform in the infra folder after a c
     pop-up, one variant at a time, and always destroy the variant that is actually deployed.
 D4: Comparison tab. Puts a baseline scan and a secured scan side by side (headline change,
     risk score per tier, and the result of every rule in both scans).
+Threats tab: the 13 STRIDE threats from docs/threat-model.md, the rules that check each one,
+    and whether the selected scan shows the threat as exposed.
 
 Run from the project folder:
     streamlit run dashboard/app.py
@@ -49,6 +51,8 @@ CONTROL_NAMES = {   # same names as Figure 3.4 and the scanner's findings
 }
 STRIDE = {"S": "Spoofing", "T": "Tampering", "R": "Repudiation", "I": "Information disclosure",
           "D": "Denial of service", "E": "Elevation of privilege"}
+# Controls that no CIS rule checks; they get custom checks in FYP2 (scanner-rules.md, open decision 1)
+CUSTOM_CHECKS = {"C1": "WAF", "C2": "no public IP", "C7": "Secrets Manager", "C10": "backups"}
 
 # Status colours (text shades that stay readable on a white page)
 GOOD, WARN, BAD, MUTED = "#0A7A1F", "#9A6200", "#C8293A", "#5B6573"
@@ -191,6 +195,60 @@ def rule_result(rule_id, findings):
     if failed:
         return f"⛔ {failed} failed · {passed} passed" if passed else f"⛔ {failed} failed"
     return f"✅ {passed} passed"
+
+
+# ---------------------------------------------------------------- threats (Threats tab)
+def threat_rows():
+    """The 13 threats from docs/threat-model.md, in the document's order (Web, App, Database, Account).
+
+    The severity comes from the 'Severity scale' table, which lists every threat ID."""
+    text = (DOCS_DIR / "threat-model.md").read_text(encoding="utf-8")
+    severity = {}
+    for row in markdown_rows(text, "Severity scale"):
+        for t in row[-1].split(","):
+            severity[t.strip()] = row[0]
+    rows = []
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 6 and cells[0].startswith("T-"):
+            tid = cells[0]
+            rows.append({"id": tid, "component": cells[1], "stride": cells[2], "threat": cells[3],
+                         "control": cells[5], "severity": severity.get(tid, cells[6] if len(cells) > 6 else "?")})
+    return rows
+
+
+def control_text(cell):
+    """'C2, C3' -> 'C2 No public IP, C3 Tier-to-tier security groups'; 'New: C11 ...' -> '... (proposed)'."""
+    if cell.startswith("New:"):
+        return cell[4:].strip() + " (proposed)"
+    return ", ".join(CONTROL_NAMES.get(c.strip(), c.strip()) for c in cell.split(","))
+
+
+def threat_status(threat, catalogue, outcomes):
+    """('Checked by' text, 'This scan' status) for one threat.
+
+    catalogue: the Rules tab rows (R1' carries the same threats as R13).
+    outcomes: rule ID -> (failed, total) in the selected scan."""
+    linked = [r for r in catalogue if threat["id"] in [t.strip() for t in r["threats"].split(",")]]
+    linked.sort(key=lambda r: 13.5 if r["id"] == "R1'" else int(r["id"][1:]))   # R1' next to R13
+    built = [r["id"] for r in linked if r["status"].startswith("✅")]
+    pending = [r["id"] for r in linked if not r["status"].startswith("✅")]
+    if linked:
+        checked_by = ", ".join(built)
+        if pending:
+            checked_by += (" · " if built else "") + ", ".join(pending) + " (FYP2)"
+    else:
+        controls = [c.strip() for c in threat["control"].split(",")]
+        names = [CUSTOM_CHECKS[c] for c in controls if c in CUSTOM_CHECKS] or [threat["control"]]
+        checked_by = f"custom check, {', '.join(names)} (FYP2)"
+    ran = [outcomes[r] for r in built if r in outcomes]
+    if any(failed for failed, _total in ran):
+        status = "⛔ Exposed"
+    elif ran:
+        status = "✅ No failing check"
+    else:
+        status = "🕒 Not checked yet"
+    return checked_by, status
 
 
 # ---------------------------------------------------------------- deploy and destroy (D3)
@@ -398,10 +456,14 @@ def tier_chart(base_scan, sec_scan):
         tooltip=["Tier", "Variant", alt.Tooltip("Risk score:Q", format=".1f"), "Failed checks"],
     )
     bars = alt.Chart(data).mark_bar(cornerRadiusEnd=4, height=14).encode(**enc)
+    # A score of 0 has no bar, so a small dot in the variant's colour keeps the series visible
+    dots = alt.Chart(data).transform_filter("datum['Risk score'] == 0").mark_point(
+        filled=True, size=55, opacity=1).encode(**enc)
     text_enc = {k: v for k, v in enc.items() if k != "color"}   # labels use the text colour, not the series colour
-    labels = alt.Chart(data).mark_text(align="left", dx=5, fontSize=12, color="#3F4E61").encode(
-        text=alt.Text("Risk score:Q", format=".1f"), **text_enc)
-    return (bars + labels).properties(height=330).configure_view(stroke=None)
+    labels = alt.Chart(data).transform_calculate(
+        label="datum['Risk score'] == 0 ? '0.0 · no risk found' : format(datum['Risk score'], '.1f')"
+    ).mark_text(align="left", dx=8, fontSize=12, color="#3F4E61").encode(text="label:N", **text_enc)
+    return (bars + dots + labels).properties(height=330).configure_view(stroke=None)
 
 
 # ---------------------------------------------------------------- live scan (D2)
@@ -519,7 +581,7 @@ st.caption("Risk score: 0 means no risk found and 100 means every check failed, 
            "(Critical 10, High 5, Medium 2, Low 1). Levels: Low below 20, Medium 20 to 49.9, High 50 and above.")
 st.write("")
 
-tab_results, tab_compare, tab_rules = st.tabs(["Results", "Comparison", "Rules"])
+tab_results, tab_compare, tab_threats, tab_rules = st.tabs(["Results", "Comparison", "Threats", "Rules"])
 
 with tab_results:
     # ------------------------------------------------------------ risk score per tier
@@ -561,6 +623,46 @@ with tab_results:
     } for f in findings])
     result_colour = lambda v: f"color: {GOOD if 'PASS' in v else BAD}; font-weight: 600"
     st.dataframe(table.style.map(result_colour, subset=["Result"]), hide_index=True, width="stretch")
+
+with tab_threats:
+    try:
+        threats_doc, rules_doc = threat_rows(), rules_catalogue()
+    except (OSError, ValueError) as err:
+        st.warning(f"⚠️ Could not read docs/threat-model.md or docs/scanner-rules.md ({err}).")
+        threats_doc = []
+    if threats_doc:
+        outcomes = rule_outcomes(findings)
+        threat_table = []
+        for t in threats_doc:
+            checked_by, status = threat_status(t, rules_doc, outcomes)
+            threat_table.append({
+                "Threat": t["id"].replace("-", "‑"),
+                "Severity": f"{t['severity']} ({WEIGHTS.get(t['severity'], '?')})",
+                "STRIDE": f"{t['stride']} · {STRIDE.get(t['stride'], t['stride'])}",
+                "Component": t["component"], "What could happen": md(t["threat"]),
+                "Control": control_text(t["control"]), "Checked by": checked_by, "This scan": status,
+            })
+        count = lambda word: sum(word in r["This scan"] for r in threat_table)
+        n_exposed, n_clear, n_unchecked = count("Exposed"), count("No failing"), count("Not checked")
+
+        st.subheader("STRIDE Threats")
+        st.markdown(
+            f'<b>{len(threat_table)} threats</b> in the STRIDE threat model &nbsp;·&nbsp; '
+            f'<span style="color:{BAD if n_exposed else MUTED}; font-weight:600">⛔ {n_exposed} exposed</span> &nbsp;·&nbsp; '
+            f'<span style="color:{GOOD if n_clear else MUTED}; font-weight:600">✅ {n_clear} with no failing check</span> &nbsp;·&nbsp; '
+            f'<span style="color:{MUTED}; font-weight:600">🕒 {n_unchecked} not checked yet</span>',
+            unsafe_allow_html=True)
+
+        def threat_colour(v):
+            return (f"color: {BAD}; font-weight: 600" if "Exposed" in v else
+                    f"color: {GOOD}; font-weight: 600" if "No failing" in v else f"color: {MUTED}")
+
+        st.table(pd.DataFrame(threat_table).style.hide(axis="index").map(threat_colour, subset=["This scan"]))
+        st.caption(f"\"This scan\" uses the scan selected in the sidebar ({scan['variant']}, {scan_time(scan)}). "
+                   "⛔ Exposed: a rule linked to the threat failed. ✅ No failing check: the linked rules that the "
+                   "prototype runs found no problem; this does not prove the threat is mitigated. "
+                   "🕒 Not checked yet: the rules or custom checks for this threat are planned for FYP2. "
+                   "R1' checks the same threats as R13.")
 
 with tab_rules:
     try:
