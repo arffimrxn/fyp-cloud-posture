@@ -8,6 +8,8 @@ certifi==2026.11.20
 charset-normalizer==3.5.3
 click==8.5.1
 colorama==0.4.6
+fonttools==4.69.1
+fpdf2==2.9.0
 h11==0.16.0
 idna==3.22
 iniconfig==2.3.1
