@@ -1,4 +1,4 @@
-"""Cloud posture dashboard (Streamlit).
+"""ScopeX dashboard (Streamlit): the cloud posture dashboard of the FYP prototype.
 
 D1: shows saved scan results from the results folder. This part makes no AWS calls,
     so it also works offline (for example if the internet fails during the demo).
@@ -45,6 +45,9 @@ INFRA_DIR = ROOT / "infra"
 STATE_FILE = INFRA_DIR / "terraform.tfstate"      # Terraform's record of what is deployed
 LOG_DIR = RESULTS_DIR / "logs"                     # one log file per Deploy or Destroy
 DELETED_DIR = RESULTS_DIR / "deleted"              # deleted scans are moved here, not erased
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+LOGO_FILE = ASSETS_DIR / "scopex_logo.png"         # ScopeX logo at the top of the sidebar
+ICON_FILE = ASSETS_DIR / "scopex_icon.png"         # ScopeX icon in the browser tab
 EXPECTED_RESOURCES = {"secured": 42, "baseline": 38}
 
 sys.path.insert(0, str(ROOT))                      # lets the dashboard use the scanner package
@@ -70,7 +73,8 @@ GOOD, WARN, BAD, MUTED = "#0A7A1F", "#9A6200", "#C8293A", "#5B6573"
 # Series colours for the two variants in charts (identity, not status; checked for colour blindness)
 VARIANT_COLOURS = {"Baseline": "#257DE0", "Secured": "#F47230"}
 
-st.set_page_config(page_title="Cloud Posture Dashboard", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="ScopeX Dashboard", layout="wide",
+                   page_icon=str(ICON_FILE) if ICON_FILE.exists() else "🛡️")
 
 st.markdown("""
 <style>
@@ -739,8 +743,11 @@ def run_live_scan():
 
 
 # ---------------------------------------------------------------- sidebar
-st.sidebar.title("🛡️ Cloud Posture")
-st.sidebar.caption("Three-tier AWS prototype · CIS AWS Foundations v7.1.0")
+if LOGO_FILE.exists():
+    st.sidebar.image(str(LOGO_FILE), width=200)
+else:                                             # the logo file is missing: show the name as text
+    st.sidebar.title("🛡️ ScopeX")
+st.sidebar.caption("Scan on Deploy  \nThree-tier AWS prototype · CIS AWS Foundations v7.1.0")
 
 job = current_job()
 busy = bool(job and job.running)
@@ -797,7 +804,8 @@ if "scans_deleted" in st.session_state:
 
 files = saved_scans()
 if not files:
-    st.title("Cloud Posture Dashboard")
+    st.title("ScopeX Dashboard")
+    st.markdown("**Scan on Deploy:** Automated Detection of Security Misconfigurations in IaaS Cloud Applications")
     st.info("No saved scans yet. Deploy a variant, then press **Run scan**.")
     st.stop()
 
@@ -826,7 +834,8 @@ findings = scan["findings"]
 overall = scan["scores"]["Overall"]
 role = scan["identity"].split("/")[-2]          # e.g. fyp-scanner-readonly
 
-st.title("Cloud Posture Dashboard")
+st.title("ScopeX Dashboard")
+st.markdown("**Scan on Deploy:** Automated Detection of Security Misconfigurations in IaaS Cloud Applications")
 st.caption(f"{scan['variant'].capitalize()} variant  ·  VPC {scan['vpc']['name']} ({scan['vpc']['id']})  ·  "
            f"region {scan['region']}  ·  scanned {scan_time(scan)}  ·  🔒 read-only role {role}")
 
