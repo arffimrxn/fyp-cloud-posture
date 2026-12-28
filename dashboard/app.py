@@ -16,6 +16,10 @@ D5: "PDF report" button. Makes an A4 PDF of the scan being viewed (with fpdf2): 
     scores, findings with remediation, every check and the threats.
 "Delete scans" button: moves the chosen saved scans (and their snapshot files) to results/deleted.
     Nothing in AWS is touched, and a scan can be restored by moving its files back.
+"Add a scan": upload a scan file or paste its JSON (for example a scan run on the Kali VM).
+    dashboard/scan_import.py checks it before it is saved to results as <variant>-<time>-uploaded.json.
+Results tab: the failed checks card counts failures by severity, and every finding names the
+    Terraform resource that fixes it in the secured variant. Comparison tab: risk score over time.
 
 Run from the project folder:
     streamlit run dashboard/app.py
@@ -25,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -53,6 +58,7 @@ EXPECTED_RESOURCES = {"secured": 42, "baseline": 38}
 sys.path.insert(0, str(ROOT))                      # lets the dashboard use the scanner package
 from scanner import config as scanner_config       # noqa: E402
 scanner_config.RESULTS_DIR = str(RESULTS_DIR)      # save new scans in the project's results folder
+from dashboard.scan_import import ScanError, parse_scan, save_scan  # noqa: E402  ("Add a scan")
 TIERS = ["Web", "App", "Database", "Account and network"]
 SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
 WEIGHTS = {"Critical": 10, "High": 5, "Medium": 2, "Low": 1}
@@ -67,6 +73,27 @@ STRIDE = {"S": "Spoofing", "T": "Tampering", "R": "Repudiation", "I": "Informati
           "D": "Denial of service", "E": "Elevation of privilege"}
 # Controls that no CIS rule checks; they get custom checks in FYP2 (scanner-rules.md, open decision 1)
 CUSTOM_CHECKS = {"C1": "WAF", "C2": "no public IP", "C7": "Secrets Manager", "C10": "backups"}
+# Where the secured variant fixes each prototype rule in the Terraform code (Module A): file, resource, how
+TF_FIX = {
+    "R13": ("infra/security.tf", "aws_vpc_security_group_ingress_rule.ssh_any_ipv4",
+            "Only the baseline creates these rules. The secured variant sets count to 0, so they are never made."),
+    "R1'": ("infra/security.tf", "aws_vpc_security_group_ingress_rule.ssh_any_ipv6",
+            "Only the baseline creates these rules. The secured variant sets count to 0, so they are never made."),
+    "R14": ("infra/security.tf", "aws_default_security_group.default",
+            "The secured variant takes over the VPC's default security group and removes all its rules."),
+    "R12": ("infra/security.tf", "aws_default_network_acl.default",
+            "The secured variant denies ports 22 and 3389 from 0.0.0.0/0, and the database subnets "
+            "get their own ACL (aws_network_acl.db)."),
+    "R2": ("infra/iam.tf", "aws_iam_policy.web, aws_iam_policy.app",
+           "The secured variant limits each tier to its own S3 folder (s3:GetObject, s3:PutObject) "
+           "instead of s3:* and rds:* on every resource."),
+    "R4": ("infra/storage.tf", "aws_s3_bucket_public_access_block.data",
+           "All four Block Public Access settings are true in the secured variant."),
+    "R3": ("infra/storage.tf", "aws_s3_bucket_policy.https_only",
+           "Only the secured variant adds this policy, which denies requests where aws:SecureTransport is false."),
+    "R10": ("infra/logging.tf", "aws_flow_log.vpc",
+            "Only the secured variant creates the flow log, its CloudWatch log group and its IAM role."),
+}
 
 # Status colours (text shades that stay readable on a white page)
 GOOD, WARN, BAD, MUTED = "#0A7A1F", "#9A6200", "#C8293A", "#5B6573"
@@ -78,7 +105,8 @@ st.set_page_config(page_title="ScopeX Dashboard", layout="wide",
 
 st.markdown("""
 <style>
-.kpi {border: 1px solid #E3E7EC; border-radius: 10px; padding: 14px 18px; background: #FFFFFF;}
+.kpi {border: 1px solid #E3E7EC; border-radius: 10px; padding: 14px 18px; background: #FFFFFF;
+     min-height: 144px;}  /* same height when a card's last line wraps (e.g. the severity counts) */
 .kpi-label {font-size: 0.85rem; color: #5B6573; margin-bottom: 4px;}
 .kpi-value {font-size: 2.1rem; font-weight: 700; line-height: 1.15;}
 .kpi-sub {font-size: 0.85rem; font-weight: 600; margin-top: 4px;}
@@ -145,7 +173,8 @@ def scan_time(scan):
 
 def scan_label(path):
     scan = load_scan(path)
-    return f"{scan['variant'].capitalize()}  ·  {scan_time(scan)}"
+    uploaded = "  ·  uploaded" if scan.get("source") == "uploaded" else ""
+    return f"{scan['variant'].capitalize()}  ·  {scan_time(scan)}{uploaded}"
 
 
 # ---------------------------------------------------------------- rules catalogue (Rules tab)
@@ -483,6 +512,41 @@ def tier_chart(base_scan, sec_scan):
     return (bars + dots + labels).properties(height=330).configure_view(stroke=None)
 
 
+def history_chart(paths):
+    """Overall risk score of every saved scan over time: one line per variant, a point per scan."""
+    rows = []
+    for p in paths:
+        try:
+            s = load_scan(p)
+            o = s["scores"]["Overall"]
+            t = datetime.fromisoformat(s["scanned_at"]).astimezone()
+            rows.append({"t": t, "Variant": s["variant"].capitalize(), "Risk score": o["normalised"],
+                         "Failed checks": f"{o['failed']} of {o['checks']}", "When": scan_time(s),
+                         "File": p.name})
+        except (OSError, ValueError, KeyError, TypeError):
+            continue                               # a broken file should not stop the chart
+    rows.sort(key=lambda r: r["t"])
+    for n, r in enumerate(rows, 1):                # evenly spaced, in the order the scans were run
+        r["Scan"] = f"{r['t']:%d %b, %H:%M}"
+        if any(q["Scan"] == r["Scan"] for q in rows[:n - 1]):
+            r["Scan"] += f" ({n})"                 # two scans in the same minute stay apart
+        del r["t"]
+    data = pd.DataFrame(rows)
+    x = alt.X("Scan:N", sort=None, title=None,
+              axis=alt.Axis(labelAngle=0, labelFontSize=12, labelColor="#3F4E61", grid=False,
+                            domain=False, ticks=False, labelLimit=120))
+    y = alt.Y("Risk score:Q", scale=alt.Scale(domain=[-3, 105]), title="Risk score (0-100)",
+              axis=alt.Axis(values=[0, 20, 50, 100], gridColor="#E7E7E7", domain=False, tickColor="#C2C2C2"))
+    color = alt.Color("Variant:N", sort=list(VARIANT_COLOURS),
+                      scale=alt.Scale(domain=list(VARIANT_COLOURS), range=list(VARIANT_COLOURS.values())),
+                      legend=alt.Legend(orient="top", title=None, labelFontSize=13, symbolType="circle"))
+    tooltip = ["Variant", "When", alt.Tooltip("Risk score:Q", format=".1f"), "Failed checks", "File"]
+    lines = alt.Chart(data).mark_line(strokeWidth=2).encode(x=x, y=y, color=color)
+    points = alt.Chart(data).mark_point(filled=True, size=110, opacity=1, stroke="#FFFFFF", strokeWidth=2).encode(
+        x=x, y=y, color=color, tooltip=tooltip)
+    return (lines + points).properties(height=280).configure_view(stroke=None)
+
+
 # ---------------------------------------------------------------- PDF report (D5)
 INK = "#1F2933"                                    # normal text colour
 PROJECT_TITLE = ("Detecting Security Misconfigurations in Three-Tier Cloud Infrastructure "
@@ -742,6 +806,24 @@ def run_live_scan():
     st.rerun()
 
 
+# ---------------------------------------------------------------- add a scan (upload or paste)
+def add_scan(raw):
+    """Check an uploaded or pasted scan and save it to results. Returns an error message, or reruns."""
+    try:
+        scan = parse_scan(raw)
+        path = save_scan(scan, RESULTS_DIR)
+    except ScanError as err:
+        return str(err)
+    except OSError as err:                         # e.g. the results folder cannot be written
+        return f"The scan could not be saved ({type(err).__name__}: {err})."
+    o = scan["scores"]["Overall"]
+    st.session_state["scan_choice"] = path         # show the new scan
+    st.session_state["add_n"] = st.session_state.get("add_n", 0) + 1   # empties the upload and paste boxes
+    st.session_state["scan_added"] = (f"Scan added: {scan['variant']} variant, {o['failed']} of {o['checks']} "
+                                      f"checks failed. Saved as results/{path.name}.")
+    st.rerun()
+
+
 # ---------------------------------------------------------------- sidebar
 if LOGO_FILE.exists():
     st.sidebar.image(str(LOGO_FILE), width=200)
@@ -778,6 +860,26 @@ st.sidebar.caption("Reads the deployed variant through the read-only role. It ca
 if st.sidebar.button("Run scan", type="primary", width="stretch", disabled=busy):
     run_live_scan()
 
+st.sidebar.subheader("Add a scan")
+with st.sidebar.expander("Upload a file or paste JSON"):
+    n_added = st.session_state.get("add_n", 0)     # a new key gives empty boxes after a scan is added
+    how = st.radio("How", ["Upload file", "Paste JSON"], horizontal=True, label_visibility="collapsed",
+                   key="add_how")
+    if how == "Upload file":
+        upload = st.file_uploader("Scan file (.json)", type=["json"], key=f"add_file_{n_added}",
+                                  max_upload_size=2)          # a real scan is about 10 KB
+        raw = upload.getvalue() if upload else None
+    else:
+        raw = st.text_area("Scan JSON", height=160, key=f"add_text_{n_added}",
+                           placeholder='{"scanned_at": "...", "variant": "baseline", ...}')
+    if st.button("Add scan", key="add_scan_btn", width="stretch"):
+        problem = add_scan(raw)
+        if problem:
+            st.error(f"⛔ {problem}")
+    st.caption("Add a scan saved on another computer. Use the file without -snapshot in its name, "
+               "for example `baseline-20261212-103604.json`, not `baseline-20261212-103604-snapshot.json`. "
+               "Nothing is sent to AWS.")
+
 # Terraform progress, or the result of the last run
 if busy:
     live_terraform_log()
@@ -801,12 +903,14 @@ elif error:
 if "scans_deleted" in st.session_state:
     n = st.session_state.pop("scans_deleted")
     st.success(f"✅ {n} saved scan{'' if n == 1 else 's'} moved to results/deleted.")
+if "scan_added" in st.session_state:
+    st.success("✅ " + st.session_state.pop("scan_added"))
 
 files = saved_scans()
 if not files:
     st.title("ScopeX Dashboard")
     st.markdown("**Scan on Deploy:** Automated Detection of Security Misconfigurations in IaaS Cloud Applications")
-    st.info("No saved scans yet. Deploy a variant, then press **Run scan**.")
+    st.info("No saved scans yet. Deploy a variant, then press **Run scan**, or add a scan file in the sidebar.")
     st.stop()
 
 st.sidebar.subheader("Saved scans")
@@ -842,7 +946,9 @@ st.caption(f"{scan['variant'].capitalize()} variant  ·  VPC {scan['vpc']['name'
 level, level_colour, level_icon = risk_level(overall["normalised"])
 n_failed, n_checks = overall["failed"], overall["checks"]
 fail_colour = BAD if n_failed else GOOD
-fail_sub = f"⛔ {n_failed} failed · {n_checks - n_failed} passed" if n_failed else "✅ All checks passed"
+by_severity = Counter(f["severity"] for f in findings if f["result"] == "FAIL")
+fail_sub = ("⛔ " + " · ".join(f"{by_severity[s]} {s}" for s in SEVERITY_ORDER if by_severity[s])
+            if n_failed else "✅ All checks passed")
 fast = scan["duration_seconds"] <= 60
 
 c1, c2, c3, c4 = st.columns(4)
@@ -889,6 +995,9 @@ with tab_results:
             st.markdown(f"**Observed:** {md(f['evidence'])}")
             st.markdown(f"**Risk:** {md(f['risk'])}")
             st.markdown(f"**Remediation:** {md(f['fix'])}")
+            if f["rule"] in TF_FIX:
+                tf_file, tf_resource, tf_how = TF_FIX[f["rule"]]
+                st.markdown(f"**Fix in Terraform:** `{tf_file}` · `{tf_resource}`  \n{md(tf_how)}")
             st.caption(f"Tier: {f['tier']}  ·  Control: {f['control']}  ·  Resource ID: {f['resource_id']}")
 
     # ------------------------------------------------------------ every check
@@ -979,7 +1088,7 @@ with tab_rules:
         used = sorted({t.strip() for r in catalogue for t in r["threats"].split(",") if t.strip()},
                       key=lambda t: (t[:3], int(t[3:]) if t[3:].isdigit() else 0))
         if threats and used:
-            with st.expander("What the threat IDs mean (from the STRIDE threat model)"):
+            with st.expander("Threat ID (Based on STRIDE)"):
                 for t in used:
                     st.markdown(f"**{t}** · {md(threats.get(t, 'not found in docs/threat-model.md'))}")
 
@@ -1047,4 +1156,11 @@ with tab_compare:
 
         st.table(cmp_table.style.hide(axis="index").map(result_colour, subset=["Baseline", "Secured", "Change"]))
         st.caption("(n of m) counts resources: for example, R13 checks every security group in the VPC.")
+
+    if len(files) >= 2:
+        st.subheader("Risk Score Over Time")
+        st.altair_chart(history_chart(files), width="stretch")
+        st.caption("Every saved scan, in the order it was run; hover over a point for its details. The baseline "
+                   "should stay high and the secured variant at 0. A secured scan above 0 usually means a "
+                   "setting was changed after deployment, as in the drift test.")
 
